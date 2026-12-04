@@ -1,6 +1,9 @@
 /** Profile-wide settings; prompt rendering is restricted to live Cabinet agents. */
 import z from '@deepseek-ai/schemastery';
 import { randomUUID } from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 
 /** Prompt section carrying the configured member block (empty when unset). */
 const MEMBER_SECTION = 'cabinet:member';
@@ -167,7 +170,10 @@ const Config = z.object({
 	avatarWorks: z.any().default('').volatile(),
 	avatarDali: z.any().default('').volatile(),
 	avatarYushi: z.any().default('').volatile(),
-	associationMode: z.any().default(false).volatile()
+	associationMode: z.any().default(false).volatile(),
+	// Runtime write guard: { mode: 'off'|'ask'|'deny', scopes: [{name, write:[prefix]}], askTools: [tool] }.
+	// Kept as z.any() like the other fields; normalizeGuard() validates at use time.
+	guard: z.any().default({})
 });
 
 /** Read one config field, tolerating both a live ref and a resolved value. */
@@ -441,6 +447,200 @@ async function prepareModelSessionApi(ctx) {
 	return { ...api, ownership };
 }
 
+// ── Runtime cabinet guard: write-scope enforcement, audit ring, approval gate ──
+// Default off (normalizeGuard returns null). Enforced in `tools/pre-execute`
+// (dsh-tools waterfall): the listener returns `{kind:'deny', reason}` to refuse,
+// resolves `{kind:'ask'}` through `ctx.get('approval').request(...)` itself
+// (missing approval service or agent → degrade to deny, mirroring pipeline.js
+// serviceAsk), and audits every decision to a 200-entry ring plus a best-effort
+// JSONL append under the profile home's logs/cabinet-audit.jsonl (append
+// failures never affect the call; the home env var is read on the pinned line).
+
+const GUARD_WRITE_TOOLS = new Set(['write', 'edit', 'apply_patch']);
+const GUARD_AUDIT_RING_MAX = 200;
+
+/** Validate raw config into a guard policy, or null when enforcement is off. */
+function normalizeGuard(raw) {
+	if (raw === null || raw === undefined || typeof raw !== 'object') return null;
+	const mode = raw.mode === 'ask' || raw.mode === 'deny' ? raw.mode : 'off';
+	if (mode === 'off') return null;
+	const scopes = Array.isArray(raw.scopes) ? raw.scopes.map((entry) => {
+		if (entry === null || typeof entry !== 'object') return null;
+		const name = typeof entry.name === 'string' ? entry.name : '';
+		const write = Array.isArray(entry.write) ? entry.write.filter((prefix) => typeof prefix === 'string' && prefix !== '') : [];
+		return name !== '' && write.length > 0 ? { name, write } : null;
+	}).filter((entry) => entry !== null) : [];
+	const askTools = Array.isArray(raw.askTools) ? raw.askTools.filter((tool) => typeof tool === 'string' && tool !== '') : [];
+	return { mode, scopes, askTools };
+}
+
+/** `gongbu-shangshu*` prefix glob, otherwise exact member-name match. */
+function guardMatchName(member, pattern) {
+	if (pattern.endsWith('*')) return member.startsWith(pattern.slice(0, -1));
+	return member === pattern;
+}
+
+/** Pull the write target from a write/edit/apply_patch invocation. */
+function guardTargetOf(tool, args) {
+	if (!GUARD_WRITE_TOOLS.has(tool)) return undefined;
+	if (args === null || typeof args !== 'object') return '';
+	if (typeof args.file_path === 'string') return args.file_path;
+	if (typeof args.path === 'string') return args.path;
+	if (typeof args.filePath === 'string') return args.filePath;
+	if (Array.isArray(args.edits)) {
+		const withPath = args.edits.find((edit) => edit !== null && typeof edit === 'object' && typeof edit.path === 'string');
+		if (withPath !== undefined) return withPath.path;
+	}
+	return '';
+}
+
+/** Resolve to an absolute real path; unresolvable paths stay absolute (new files). */
+function guardNormalize(target, workspace) {
+	const absolute = path.isAbsolute(target) ? path.resolve(target) : path.resolve(workspace, target);
+	try { return fs.realpathSync(absolute); } catch { return absolute; }
+}
+
+/** Path-prefix hit: equal to the prefix or inside it (prefix written with or without trailing sep). */
+function guardPrefixHit(target, prefixes, workspace) {
+	for (const prefix of prefixes) {
+		const absolute = path.isAbsolute(prefix) ? path.resolve(prefix) : path.resolve(workspace, prefix);
+		let base = absolute;
+		try { base = fs.realpathSync(absolute); } catch { /* prefix may not exist yet */ }
+		const trimmed = base.endsWith(path.sep) ? base.slice(0, -1) : base;
+		if (target === trimmed || target.startsWith(trimmed + path.sep)) return true;
+	}
+	return false;
+}
+
+/**
+ * Pure decision for one execution: allow / deny / ask with a human reason.
+ * `audited:false` marks calls policy did not path-judge (bash and other
+ * read-only tools) — recorded as 未审计, never falsely refused.
+ */
+function guardDecide(exec, guard, workspace) {
+	const tool = typeof exec?.name === 'string' ? exec.name : '';
+	const member = typeof exec?.agent?.name === 'string' && exec.agent.name !== '' ? exec.agent.name
+		: typeof exec?.agent?.id === 'string' ? exec.agent.id : 'unknown';
+	const base = { member, tool, target: undefined, audited: true };
+	if (guard === null) return { ...base, kind: 'allow', audited: false, reason: 'guard off' };
+	if (guard.askTools.includes(tool)) {
+		return { ...base, kind: 'ask', reason: `cabinet-guard: 工具「${tool}」需要审批（成员 ${member}）` };
+	}
+	if (!GUARD_WRITE_TOOLS.has(tool)) {
+		return { ...base, kind: 'allow', audited: false, reason: '未审计（不做路径判定）' };
+	}
+	const rawTarget = guardTargetOf(tool, exec?.arguments);
+	const target = typeof rawTarget === 'string' && rawTarget !== '' ? guardNormalize(rawTarget, workspace) : '';
+	const own = guard.scopes.filter((scope) => guardMatchName(member, scope.name));
+	const allowList = guard.scopes.map((scope) => `${scope.name} → ${scope.write.join(', ')}`).join('；') || '(未配置)';
+	const miss = `目标「${rawTarget === '' ? '(无路径)' : rawTarget}」不在允许写入范围；允许范围：${allowList}`;
+	if (target !== '' && own.some((scope) => guardPrefixHit(target, scope.write, workspace))) {
+		return { ...base, kind: 'allow', target, reason: `写入范围内：${rawTarget}` };
+	}
+	if (guard.mode === 'ask') {
+		return { ...base, kind: 'ask', target, reason: `cabinet-guard: 成员「${member}」的 ${tool} 越界，${miss}` };
+	}
+	return { ...base, kind: 'deny', target, reason: `cabinet-guard: 成员「${member}」的 ${tool} 被拒，${miss}` };
+}
+
+/** Resolve an ask through the approval seam; no service / no agent / non-grant → deny. */
+async function resolveGuardAsk(exec, decision, getApproval) {
+	const approval = typeof getApproval === 'function' ? getApproval() : undefined;
+	if (approval === undefined || approval === null || typeof approval.request !== 'function') {
+		return { kind: 'deny', reason: `${decision.reason}；无审批服务，降级拒绝` };
+	}
+	if (exec?.agent === undefined || exec?.agent === null) {
+		return { kind: 'deny', reason: `${decision.reason}；调用无 agent，无法送审，降级拒绝` };
+	}
+	try {
+		const outcome = await approval.request({
+			agent: exec.agent,
+			toolName: exec.name,
+			...(exec.callId !== undefined ? { callId: exec.callId } : {}),
+			reason: decision.reason,
+			...(exec.signal !== undefined && exec.signal !== null ? { signal: exec.signal } : {})
+		});
+		if (outcome === 'allowed-once') return { kind: 'allow', reason: '审批通过' };
+		return { kind: 'deny', reason: `${decision.reason}；审批结果「${String(outcome)}」，拒绝` };
+	} catch (error) {
+		return { kind: 'deny', reason: `${decision.reason}；审批异常，降级拒绝：${String(error)}` };
+	}
+}
+
+/** 200-entry ring + best-effort JSONL append; append failure never throws out. */
+function createGuardAudit() {
+	const ring = [];
+	// Fail-closed sink: once an append fails the audit is marked unavailable and
+	// write-class tools are refused (mode≠off) instead of passing unaudited.
+	// The home env var appears only on this line — verify whitelists exactly it.
+	let available = true;
+	const auditFile = () => path.join(process.env.DSH_HOME || path.join(os.homedir(), '.dsh'), 'logs', 'cabinet-audit.jsonl');
+	const append = (record) => {
+		if (!available) return false;
+		try {
+			const file = auditFile();
+			fs.mkdirSync(path.dirname(file), { recursive: true });
+			fs.appendFileSync(file, JSON.stringify(record) + '\n');
+			return true;
+		} catch {
+			available = false;
+			return false;
+		}
+	};
+	return {
+		get available() { return available; },
+		push(entry) {
+			const record = { time: new Date().toISOString(), ...entry };
+			ring.push(record);
+			if (ring.length > GUARD_AUDIT_RING_MAX) ring.splice(0, ring.length - GUARD_AUDIT_RING_MAX);
+			return { record, persisted: append(record) };
+		},
+		recent(limit) {
+			const want = Number.isFinite(limit) && limit > 0 ? Math.min(Math.floor(limit), ring.length) : ring.length;
+			return ring.slice(ring.length - want);
+		}
+	};
+}
+
+/**
+ * Build the `tools/pre-execute` listener. Reads config live through readField
+ * so a volatile `guard` edit applies without remount.
+ */
+function makeCabinetGuardListener({ ctx, config, audit, workspace }) {
+	return async (exec, next) => {
+		const guard = normalizeGuard(readField(config, 'guard'));
+		if (guard === null) return next();
+		const decision = guardDecide(exec, guard, typeof workspace === 'function' ? workspace() : workspace);
+		const isWrite = GUARD_WRITE_TOOLS.has(decision.tool);
+		const unavailable = `cabinet-guard: 审计不可用，拒绝写入（成员 ${decision.member} 的 ${decision.tool}，目标 ${decision.target ?? '(无路径)'}）`;
+		// Fail-closed: an unauditable write is refused even before path judgment.
+		if (isWrite && !audit.available) {
+			audit.push({ member: decision.member, tool: decision.tool, target: decision.target, decision: 'deny', audited: true, reason: unavailable });
+			return { kind: 'deny', reason: unavailable };
+		}
+		if (decision.kind === 'allow') {
+			const outcome = audit.push({ member: decision.member, tool: decision.tool, target: decision.target, decision: 'allow', audited: decision.audited, reason: decision.reason });
+			// The very append that just failed flips the sink: refuse the write.
+			if (isWrite && !outcome.persisted) {
+				audit.push({ member: decision.member, tool: decision.tool, target: decision.target, decision: 'deny', audited: true, reason: unavailable });
+				return { kind: 'deny', reason: unavailable };
+			}
+			return next();
+		}
+		if (decision.kind === 'deny') {
+			audit.push({ member: decision.member, tool: decision.tool, target: decision.target, decision: 'deny', audited: true, reason: decision.reason });
+			return { kind: 'deny', reason: decision.reason };
+		}
+		const resolved = await resolveGuardAsk(exec, decision, () => ctx?.get?.('approval'));
+		audit.push({
+			member: decision.member, tool: decision.tool, target: decision.target,
+			decision: resolved.kind === 'allow' ? 'allow' : 'ask-denied', audited: true, reason: resolved.reason
+		});
+		if (resolved.kind === 'allow') return next();
+		return { kind: 'deny', reason: resolved.reason };
+	};
+}
+
 /** Host plugin entry. */
 function attachPreparedMemberModel(ctx, config, agent, attached, routeMemory, sessionApi) {
 	let active = true;
@@ -555,6 +755,13 @@ const inject = ['systemPrompt', 'loader', 'sessionProjections'];
 
 /** Register the runtime member block as a prompt section. */
 async function apply(ctx, config) {
+	// Runtime write guard + audit ring, exposed for the panel as `cabinet-audit`.
+	const guardAudit = createGuardAudit();
+	try { ctx.set('cabinet-audit', { recent: (limit) => guardAudit.recent(limit) }); } catch { /* service registry unavailable */ }
+	ctx.effect(() => {
+		const off = ctx.on('tools/pre-execute', makeCabinetGuardListener({ ctx, config, audit: guardAudit, workspace: () => process.cwd() }));
+		return () => { try { off?.(); } catch { /* already disposed */ } };
+	}, 'cabinet: write guard');
 	let sessionApi;
 	try { sessionApi = await prepareModelSessionApi(ctx); }
 	catch { /* Legacy hosts need no records; rc.1 overrides fail closed below. */ }
@@ -602,4 +809,4 @@ async function apply(ctx, config) {
 	}, 'cabinet-member: model selection');
 }
 
-export { prepareModelSessionApi, bureauOf, sectionText, memberBlock, memberModel, modelRoute, clampModel, attachMemberModel, associationModeOf, associationLine, Config, DEFAULT_LEAD_PROMPT, DEFAULT_MEMBER_PROMPTS, MEMBER_KEYS, MEMBER_LABELS, MEMBER_SECTION, MAX_AVATAR_LENGTH, MAX_MODEL_LENGTH, MAX_NAME_LENGTH, MAX_PROMPT_LENGTH, apply, inject, name };
+export { prepareModelSessionApi, bureauOf, sectionText, memberBlock, memberModel, modelRoute, clampModel, attachMemberModel, associationModeOf, associationLine, normalizeGuard, guardMatchName, guardTargetOf, guardDecide, resolveGuardAsk, createGuardAudit, makeCabinetGuardListener, Config, DEFAULT_LEAD_PROMPT, DEFAULT_MEMBER_PROMPTS, MEMBER_KEYS, MEMBER_LABELS, MEMBER_SECTION, MAX_AVATAR_LENGTH, MAX_MODEL_LENGTH, MAX_NAME_LENGTH, MAX_PROMPT_LENGTH, apply, inject, name };
