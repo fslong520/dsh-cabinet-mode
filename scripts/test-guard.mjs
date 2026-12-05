@@ -16,7 +16,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {
-	normalizeGuard,
+	normalizeGuard, resolveCabinetField, cabinetConfigFile,
 	guardDecide,
 	createGuardAudit,
 	makeCabinetGuardListener
@@ -192,5 +192,119 @@ await check('9) sink down → available pre-check denies the NEXT write before a
 assert.equal(normalizeGuard(undefined), null);
 assert.equal(normalizeGuard({ mode: 'off' }), null);
 assert.equal(guardDecide(makeExec('read', {}), denyPolicy, workspace).audited, false);
-assert.equal(passed, 9);
-console.log(`test-guard: ${passed}/9 PASS`);
+await check('10) config source wins over env and file (priority)', () => {
+	const resolved = resolveCabinetField({
+		config: { guard: { mode: 'deny' } },
+		field: 'guard', envName: 'CABINET_GUARD',
+		env: { CABINET_GUARD: '{"mode":"ask"}' },
+		readText: () => '{"guard":{"mode":"off"}}'
+	});
+	assert.equal(resolved.source, 'config');
+	assert.equal(resolved.raw.mode, 'deny');
+	assert.equal(resolved.warning, undefined);
+});
+
+await check('11) env JSON source when plugin config is empty', () => {
+	const resolved = resolveCabinetField({
+		config: { guard: {} }, field: 'guard', envName: 'CABINET_GUARD',
+		env: { CABINET_GUARD: '{"mode":"ask","scopes":[{"name":"probe*","write":["/tmp/out"]}]}' },
+		readText: () => '{"guard":{"mode":"deny"}}'
+	});
+	assert.equal(resolved.source, 'env');
+	assert.equal(resolved.raw.mode, 'ask');
+	assert.equal(resolved.raw.scopes[0].write[0], '/tmp/out');
+});
+
+await check('12) invalid env JSON degrades to off with one warning, never throws', () => {
+	const resolved = resolveCabinetField({
+		config: {}, field: 'guard', envName: 'CABINET_GUARD',
+		env: { CABINET_GUARD: '{oops' }, readText: () => null
+	});
+	assert.equal(resolved.source, 'off');
+	assert.equal(resolved.raw, null);
+	assert.match(resolved.warning, /CABINET_GUARD JSON invalid/);
+	const notObject = resolveCabinetField({
+		config: {}, field: 'guard', envName: 'CABINET_GUARD',
+		env: { CABINET_GUARD: '[1,2]' }, readText: () => null
+	});
+	assert.equal(notObject.source, 'off');
+	assert.match(notObject.warning, /not a JSON object/);
+});
+
+await check('13) file source under the profile home; missing and invalid both safe', () => {
+	const onFile = resolveCabinetField({
+		config: {}, field: 'guard', envName: 'CABINET_GUARD',
+		env: {}, readText: () => '{"guard":{"mode":"deny"}}'
+	});
+	assert.equal(onFile.source, 'file');
+	assert.equal(onFile.raw.mode, 'deny');
+	const missing = resolveCabinetField({
+		config: {}, field: 'guard', envName: 'CABINET_GUARD',
+		env: {}, readText: () => null
+	});
+	assert.equal(missing.source, 'off');
+	assert.equal(missing.warning, undefined, 'absent file is plain off, no warn');
+	const broken = resolveCabinetField({
+		config: {}, field: 'guard', envName: 'CABINET_GUARD',
+		env: {}, readText: () => '{oops'
+	});
+	assert.equal(broken.source, 'off');
+	assert.match(broken.warning, /cabinet-config\.json JSON invalid/);
+	const unreadable = resolveCabinetField({
+		config: {}, field: 'guard', envName: 'CABINET_GUARD',
+		env: {}, readText: () => { throw new Error('EACCES'); }
+	});
+	assert.equal(unreadable.source, 'off');
+	assert.match(unreadable.warning, /file unreadable/);
+	assert.ok(cabinetConfigFile().endsWith('cabinet-config.json'), 'config path derives from the pinned sink line');
+});
+
+await check('14) trailing separators: /tmp/out equals /tmp/out/, /tmp/outside never hits', () => {
+	const policy = normalizeGuard({ mode: 'deny', scopes: [{ name: 'probe*', write: ['/tmp/cab-out/'] }], askTools: [] });
+	assert.ok(policy !== null, 'policy built');
+	const decide = (target) => guardDecide({ name: 'write', arguments: { file_path: target }, agent: { name: 'probe-mate' } }, policy, '/tmp/cab-ws');
+	assert.equal(decide('/tmp/cab-out').kind, 'allow', 'target without slash vs prefix with slash');
+	assert.equal(decide('/tmp/cab-out/').kind, 'allow', 'target with slash vs prefix with slash');
+	assert.equal(decide('/tmp/cab-out/nested.txt').kind, 'allow', 'inside the prefix');
+	assert.equal(decide('/tmp/cab-outside').kind, 'deny', 'sibling sharing the prefix never hits');
+	assert.equal(decide('/tmp/cab-outside/').kind, 'deny', 'sibling with slash never hits');
+	const rel = normalizeGuard({ mode: 'deny', scopes: [{ name: 'probe*', write: ['allowed/'] }], askTools: [] });
+	const relDecide = (target) => guardDecide({ name: 'write', arguments: { file_path: target }, agent: { name: 'probe-mate' } }, rel, '/tmp/cab-ws');
+	assert.equal(relDecide('allowed').kind, 'allow', 'relative prefix without slash');
+	assert.equal(relDecide('allowed/').kind, 'allow', 'relative prefix with slash');
+	assert.equal(relDecide('allowedish').kind, 'deny', 'relative sibling never hits');
+});
+
+await check('15) P0-a: exec-carried session cwd beats the listener workspace', async () => {
+	// Service cwd (listener workspace) differs from the exec's session cwd:
+	// relative allowed/ok.txt must resolve under the session workspace, and
+	// the audit row must carry NO fallback marker.
+	const p0aPolicy = normalizeGuard({ mode: 'deny', scopes: [{ name: 'gongbu-shangshu*', write: ['allowed'] }], askTools: [] });
+	const audit = createGuardAudit();
+	const ctx = { get: () => undefined };
+	const listen = makeCabinetGuardListener({ ctx, config: { guard: p0aPolicy }, audit, workspace: () => workspace });
+	const wsRoot = path.join(os.tmpdir(), 'cabinet-p0a-ws');
+	const exec = makeExec('write', { file_path: 'allowed/ok.txt' });
+	exec.agent.session = { meta: { cwd: wsRoot } };
+	const decision = await listen(exec, next);
+	assert.equal(decision.kind, 'allow', 'session workspace resolves the relative write into scope');
+	const [entry] = audit.recent();
+	assert.ok(entry.target.startsWith(wsRoot + path.sep), `target must resolve under exec cwd, got ${entry.target}`);
+	assert.ok(!entry.target.startsWith(workspace + path.sep), 'service cwd must not be used while exec carries cwd');
+	assert.ok(!entry.reason.includes('workspace=process-cwd-fallback'), 'no marker when exec carries cwd');
+});
+
+await check('16) P0-a: exec without cwd falls back and the audit reason is marked', async () => {
+	const p0aPolicy = normalizeGuard({ mode: 'deny', scopes: [{ name: 'gongbu-shangshu*', write: ['allowed'] }], askTools: [] });
+	const audit = createGuardAudit();
+	const ctx = { get: () => undefined };
+	const listen = makeCabinetGuardListener({ ctx, config: { guard: p0aPolicy }, audit, workspace: () => workspace });
+	const decision = await listen(makeExec('write', { file_path: 'allowed/ok.txt' }), next);
+	assert.equal(decision.kind, 'allow', 'fallback workspace still judges the relative write');
+	const [entry] = audit.recent();
+	assert.ok(entry.target.startsWith(workspace + path.sep), `target resolves under the fallback workspace, got ${entry.target}`);
+	assert.ok(entry.reason.includes('workspace=process-cwd-fallback'), `audit reason must carry the fallback marker, got ${entry.reason}`);
+});
+
+assert.equal(passed, 16);
+console.log(`test-guard: ${passed}/16 PASS`);
