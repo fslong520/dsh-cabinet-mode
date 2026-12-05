@@ -187,6 +187,71 @@ function readField(config, field) {
 	}
 }
 
+/**
+ * Guard config fallback chain (deploy P0): the profile patch cannot override
+ * the cabinet-ui row, so the plugin config alone never carries guard and
+ * readField() sees {}. Priority: non-empty plugin config -> env JSON
+ * (CABINET_GUARD) -> cabinet-config.json under the profile home
+ * ({guard:{...}}) -> off. Invalid JSON / unreadable file degrades to off with
+ * ONE warn and never throws.
+ */
+function cabinetConfigFile() {
+	// Derived from the pinned audit sink line so no extra home-env read is needed.
+	return path.join(path.dirname(createGuardAudit().auditFile()), '..', 'cabinet-config.json');
+}
+
+function isNonEmptyObject(value) {
+	return value !== null && typeof value === 'object' && !Array.isArray(value) && Object.keys(value).length > 0;
+}
+
+/** Parse one JSON config blob; anything but a JSON object degrades to off + warn. */
+function parseCabinetJson(text, label) {
+	try {
+		const parsed = JSON.parse(text);
+		if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+			return { warning: `cabinet-config: ${label} is not a JSON object, disabled` };
+		}
+		return { raw: parsed };
+	} catch (error) {
+		return { warning: `cabinet-config: ${label} JSON invalid (${String(error?.message ?? error)}), disabled` };
+	}
+}
+
+/**
+ * Resolve one config field through the fallback chain. `env` and `readText`
+ * are injectable so tests drive all three sources without touching the host.
+ */
+function resolveCabinetField({ config, field, envName, env, readText }) {
+	try {
+		const live = readField(config, field);
+		if (isNonEmptyObject(live)) return { raw: live, source: 'config' };
+		const envRaw = env?.[envName];
+		if (typeof envRaw === 'string' && envRaw.trim() !== '') {
+			const parsed = parseCabinetJson(envRaw.trim(), `env ${envName}`);
+			if (parsed.warning !== undefined) return { raw: null, source: 'off', warning: parsed.warning };
+			return { raw: parsed.raw, source: 'env' };
+		}
+		const read = typeof readText === 'function' ? readText : (file) => {
+			try { return fs.readFileSync(file, 'utf8'); } catch (error) {
+				if (error?.code === 'ENOENT') return null;
+				throw error;
+			}
+		};
+		let text = null;
+		try { text = read(cabinetConfigFile()); } catch (error) {
+			return { raw: null, source: 'off', warning: `cabinet-config: file unreadable (${String(error?.message ?? error)}), disabled` };
+		}
+		if (typeof text !== 'string' || text.trim() === '') return { raw: null, source: 'off' };
+		const parsed = parseCabinetJson(text.trim(), 'file cabinet-config.json');
+		if (parsed.warning !== undefined) return { raw: null, source: 'off', warning: parsed.warning };
+		const section = parsed.raw[field];
+		if (isNonEmptyObject(section)) return { raw: section, source: 'file' };
+		return { raw: null, source: 'off' };
+	} catch (error) {
+		return { raw: null, source: 'off', warning: `cabinet-config: ${field} resolve failed (${String(error?.message ?? error)}), disabled` };
+	}
+}
+
 /** Coerce a stored text field to a trimmed, bounded string. */
 function clampText(value, limit) {
 	if (typeof value !== 'string') return '';
@@ -500,14 +565,27 @@ function guardNormalize(target, workspace) {
 	try { return fs.realpathSync(absolute); } catch { return absolute; }
 }
 
-/** Path-prefix hit: equal to the prefix or inside it (prefix written with or without trailing sep). */
+/** Strip every trailing path separator except the root itself. */
+function stripTrailingSeps(p) {
+	let out = String(p);
+	while (out.length > 1 && out.endsWith(path.sep)) out = out.slice(0, -1);
+	return out;
+}
+
+/**
+ * Path-prefix hit: equal to the prefix or inside it. Trailing separators are
+ * stripped on BOTH sides, so `/tmp/out` and `/tmp/out/` are equivalent in any
+ * combination, while `/tmp/outside` never matches the `/tmp/out` prefix.
+ */
 function guardPrefixHit(target, prefixes, workspace) {
+	const hit = stripTrailingSeps(target);
 	for (const prefix of prefixes) {
 		const absolute = path.isAbsolute(prefix) ? path.resolve(prefix) : path.resolve(workspace, prefix);
 		let base = absolute;
 		try { base = fs.realpathSync(absolute); } catch { /* prefix may not exist yet */ }
-		const trimmed = base.endsWith(path.sep) ? base.slice(0, -1) : base;
-		if (target === trimmed || target.startsWith(trimmed + path.sep)) return true;
+		const trimmed = stripTrailingSeps(base);
+		if (hit === trimmed) return true;
+		if (trimmed === path.sep ? hit.startsWith(path.sep) : hit.startsWith(trimmed + path.sep)) return true;
 	}
 	return false;
 }
@@ -589,6 +667,7 @@ function createGuardAudit() {
 	};
 	return {
 		get available() { return available; },
+		auditFile,
 		push(entry) {
 			const record = { time: new Date().toISOString(), ...entry };
 			ring.push(record);
@@ -603,38 +682,72 @@ function createGuardAudit() {
 }
 
 /**
- * Build the `tools/pre-execute` listener. Reads config live through readField
- * so a volatile `guard` edit applies without remount.
+ * Resolve the workspace this exec should be judged against: the session
+ * workspace carried on the exec (session meta cwd, session cwd, agent meta
+ * cwd, exec workspace, agent workspace, args.cwd) beats the listener's
+ * service cwd and tags every audit row `workspace=process-cwd-fallback`.
  */
-function makeCabinetGuardListener({ ctx, config, audit, workspace }) {
+function execWorkspace(exec) {
+	if (exec === null || typeof exec !== 'object') return undefined;
+	const agent = exec.agent !== null && typeof exec.agent === 'object' ? exec.agent : undefined;
+	const session = (agent !== undefined && agent.session !== null && typeof agent.session === 'object' ? agent.session : undefined)
+		?? (exec.session !== null && typeof exec.session === 'object' ? exec.session : undefined);
+	const args = exec.arguments !== null && typeof exec.arguments === 'object' ? exec.arguments : undefined;
+	const candidates = [
+		session !== undefined && session.meta !== null && typeof session.meta === 'object' ? session.meta.cwd : undefined,
+		session !== undefined ? session.cwd : undefined,
+		agent !== undefined && agent.meta !== null && typeof agent.meta === 'object' ? agent.meta.cwd : undefined,
+		exec.workspace,
+		agent !== undefined ? agent.workspace : undefined,
+		args !== undefined ? args.cwd : undefined
+	];
+	for (const candidate of candidates) {
+		if (typeof candidate === 'string' && candidate !== '') return candidate;
+	}
+	return undefined;
+}
+
+/**
+ * Build the `tools/pre-execute` listener. Reads config live through readField
+ * so a volatile `guard` edit applies without remount; falls back to the
+ * startup-resolved guard config when the live row is empty.
+ */
+function makeCabinetGuardListener({ ctx, config, audit, workspace, fallback }) {
 	return async (exec, next) => {
-		const guard = normalizeGuard(readField(config, 'guard'));
+		const live = readField(config, 'guard');
+		const guard = normalizeGuard(isNonEmptyObject(live) ? live : fallback);
 		if (guard === null) return next();
-		const decision = guardDecide(exec, guard, typeof workspace === 'function' ? workspace() : workspace);
+		// P0-a: judge paths against the session workspace carried on the exec;
+		// only when the host attaches none do we fall back to the service cwd,
+		// and then every audit row of this call carries the marker.
+		const sessionWorkspace = execWorkspace(exec);
+		const mark = sessionWorkspace === undefined ? ' workspace=process-cwd-fallback' : '';
+		const ws = sessionWorkspace ?? (typeof workspace === 'function' ? workspace() : workspace);
+		const decision = guardDecide(exec, guard, ws);
 		const isWrite = GUARD_WRITE_TOOLS.has(decision.tool);
 		const unavailable = `cabinet-guard: 审计不可用，拒绝写入（成员 ${decision.member} 的 ${decision.tool}，目标 ${decision.target ?? '(无路径)'}）`;
 		// Fail-closed: an unauditable write is refused even before path judgment.
 		if (isWrite && !audit.available) {
-			audit.push({ member: decision.member, tool: decision.tool, target: decision.target, decision: 'deny', audited: true, reason: unavailable });
+			audit.push({ member: decision.member, tool: decision.tool, target: decision.target, decision: 'deny', audited: true, reason: unavailable + mark });
 			return { kind: 'deny', reason: unavailable };
 		}
 		if (decision.kind === 'allow') {
-			const outcome = audit.push({ member: decision.member, tool: decision.tool, target: decision.target, decision: 'allow', audited: decision.audited, reason: decision.reason });
+			const outcome = audit.push({ member: decision.member, tool: decision.tool, target: decision.target, decision: 'allow', audited: decision.audited, reason: decision.reason + mark });
 			// The very append that just failed flips the sink: refuse the write.
 			if (isWrite && !outcome.persisted) {
-				audit.push({ member: decision.member, tool: decision.tool, target: decision.target, decision: 'deny', audited: true, reason: unavailable });
+				audit.push({ member: decision.member, tool: decision.tool, target: decision.target, decision: 'deny', audited: true, reason: unavailable + mark });
 				return { kind: 'deny', reason: unavailable };
 			}
 			return next();
 		}
 		if (decision.kind === 'deny') {
-			audit.push({ member: decision.member, tool: decision.tool, target: decision.target, decision: 'deny', audited: true, reason: decision.reason });
+			audit.push({ member: decision.member, tool: decision.tool, target: decision.target, decision: 'deny', audited: true, reason: decision.reason + mark });
 			return { kind: 'deny', reason: decision.reason };
 		}
 		const resolved = await resolveGuardAsk(exec, decision, () => ctx?.get?.('approval'));
 		audit.push({
 			member: decision.member, tool: decision.tool, target: decision.target,
-			decision: resolved.kind === 'allow' ? 'allow' : 'ask-denied', audited: true, reason: resolved.reason
+			decision: resolved.kind === 'allow' ? 'allow' : 'ask-denied', audited: true, reason: resolved.reason + mark
 		});
 		if (resolved.kind === 'allow') return next();
 		return { kind: 'deny', reason: resolved.reason };
@@ -755,11 +868,21 @@ const inject = ['systemPrompt', 'loader', 'sessionProjections'];
 
 /** Register the runtime member block as a prompt section. */
 async function apply(ctx, config) {
+	// Guard config fallback chain (P0): profile patches cannot reach this row,
+	// so guard resolves once at startup through config -> env -> file -> off.
+	// Failures degrade to off with one warn; the effective source is logged once.
+	const guardFallback = resolveCabinetField({ config, field: 'guard', envName: 'CABINET_GUARD', env: process.env });
+	if (guardFallback.warning !== undefined) { try { ctx.logger?.warn?.(guardFallback.warning); } catch { /* logger unavailable */ } }
+	// One stdout line, only when something is actually configured (ctx.logger
+	// never reaches stdout and carries no marker string).
+	if (guardFallback.source !== 'off') {
+		try { console.log(`cabinet: config source guard=${guardFallback.source}`); } catch { /* console unavailable */ }
+	}
 	// Runtime write guard + audit ring, exposed for the panel as `cabinet-audit`.
 	const guardAudit = createGuardAudit();
 	try { ctx.set('cabinet-audit', { recent: (limit) => guardAudit.recent(limit) }); } catch { /* service registry unavailable */ }
 	ctx.effect(() => {
-		const off = ctx.on('tools/pre-execute', makeCabinetGuardListener({ ctx, config, audit: guardAudit, workspace: () => process.cwd() }));
+		const off = ctx.on('tools/pre-execute', makeCabinetGuardListener({ ctx, config, audit: guardAudit, workspace: () => process.cwd(), fallback: guardFallback.raw }));
 		return () => { try { off?.(); } catch { /* already disposed */ } };
 	}, 'cabinet: write guard');
 	let sessionApi;
@@ -809,4 +932,4 @@ async function apply(ctx, config) {
 	}, 'cabinet-member: model selection');
 }
 
-export { prepareModelSessionApi, bureauOf, sectionText, memberBlock, memberModel, modelRoute, clampModel, attachMemberModel, associationModeOf, associationLine, normalizeGuard, guardMatchName, guardTargetOf, guardDecide, resolveGuardAsk, createGuardAudit, makeCabinetGuardListener, Config, DEFAULT_LEAD_PROMPT, DEFAULT_MEMBER_PROMPTS, MEMBER_KEYS, MEMBER_LABELS, MEMBER_SECTION, MAX_AVATAR_LENGTH, MAX_MODEL_LENGTH, MAX_NAME_LENGTH, MAX_PROMPT_LENGTH, apply, inject, name };
+export { prepareModelSessionApi, bureauOf, sectionText, memberBlock, memberModel, modelRoute, clampModel, attachMemberModel, associationModeOf, associationLine, normalizeGuard, guardMatchName, guardTargetOf, guardDecide, resolveGuardAsk, createGuardAudit, makeCabinetGuardListener, resolveCabinetField, parseCabinetJson, isNonEmptyObject, cabinetConfigFile, execWorkspace, stripTrailingSeps, guardPrefixHit, Config, DEFAULT_LEAD_PROMPT, DEFAULT_MEMBER_PROMPTS, MEMBER_KEYS, MEMBER_LABELS, MEMBER_SECTION, MAX_AVATAR_LENGTH, MAX_MODEL_LENGTH, MAX_NAME_LENGTH, MAX_PROMPT_LENGTH, apply, inject, name };
