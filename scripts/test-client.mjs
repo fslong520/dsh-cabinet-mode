@@ -4292,7 +4292,12 @@ const prbScopeRows = prbNodes.filter((node) => node.props?.['data-cabinet-member
 assert.equal(prbScopeRows.length, 1, 'only the tasked mate carries a scopes row (no activeTask -> no row)');
 const prbScope = prbScopeRows[0];
 const prbScopeText = JSON.stringify(prbScope);
-assert.ok(prbScopeText.includes('client.js') && prbScopeText.includes('scripts/test-client.mjs'), 'first two write scopes render');
+// 审计 4dbc1513 #7：先钉「可见文本」确实带具体路径片段（不是只有 title 里有），
+// 再断言截断/等 N 项——去掉可见路径断言此用例仍会绿，故它不是恒真。
+const prbScopeVisible = String((prbScope.children || []).flat(Infinity).join(''));
+assert.ok(prbScopeVisible.includes('client.js'), 'visible scope text carries client.js, got ' + JSON.stringify(prbScopeVisible));
+assert.ok(prbScopeVisible.includes('scripts/test-client.mjs'), 'visible scope text carries scripts/test-client.mjs, got ' + JSON.stringify(prbScopeVisible));
+assert.ok(prbScopeVisible.includes('\u7B49 1 \u9879'), 'visible scope text carries the truncation suffix, got ' + JSON.stringify(prbScopeVisible));
 assert.ok(prbScopeText.includes('\u7B49 1 \u9879'), 'remaining scope renders as 等 1 项');
 assert.ok(!String(prbScope.children).includes('docs/x.md'), 'the third scope stays behind 等 N 项');
 assert.equal(prbScope.props.title, 'client.js, scripts/test-client.mjs, docs/x.md', 'title carries the full scope list');
@@ -4300,6 +4305,48 @@ assert.equal(prbScope.props.title, 'client.js, scripts/test-client.mjs, docs/x.m
 assert.equal(prbNodes.filter((node) => node.props?.['data-cabinet-member-reports'] === '1').length, 3, 'mates report to the lead; the lead card never shows a report line');
 assert.ok(prbNodes.some((node) => typeof node.props?.['data-cabinet-member-bureau'] === 'string' && node.props['data-cabinet-member-bureau'] !== ''), 'bureau label reuses the existing bureau tag');
 assert.ok(prbNodes.some((node) => node.props?.['data-cabinet-member-roster'] === '1'), 'roster (编制) line renders');
+// 审计 4dbc1513 #3：查看阁臣子会话时（无 parentSessionId hint），memberOwnsTask
+// 的首辅兜底不得把「被查看会话」当首辅身份——owner=lead 的任务只归首辅。
+// role-less lead：首辅身份只能走 memberOwnsTask 的兜底（member.id === leadSessionId
+// && member.role !== 'mate'）——正是审计 4dbc1513 #3 说的那个参数。
+const audit3Team = { members: [
+  { id: 'sess-lead', name: 'lead', phase: 'active' },
+  { id: 'm-probe', name: 'works', role: 'mate', phase: 'active' },
+], tasks: [{ id: 't-lead-1', ownerName: 'lead', subject: '首辅任务', status: 'in_progress' }] };
+// 关键：被查看会话本身也在 projections 里带同名 agentTeam（否则面板解析不出
+// 名册、直接走无团队兜底，归属断言就无从谈起）。
+const audit3Projections = {
+  'sess-lead': { values: { agentTeam: audit3Team } },
+  'm-probe': { values: { agentTeam: audit3Team } },
+};
+const audit3Nodes = elements(client.CabinetPanel({
+  sessionId: 'm-probe',
+  useSession: (select) => select({}),
+  useSessions: (select) => select({ projectionsBySession: audit3Projections }),
+  useSessionStatus: (select) => select(new Map()),
+  t: (key) => client.zh[key] || key,
+}));
+const audit3Cells = audit3Nodes.filter((node) => node.props?.['data-cabinet-node'] !== undefined);
+const audit3MateCell = audit3Cells.find((node) => node.props.key === 'member:m-probe');
+assert.ok(audit3MateCell, '阁臣卡在场, got ' + JSON.stringify(audit3Cells.map((node) => node.props.key)));
+// 查看阁臣会话时，若兜底错把被查看会话当首辅身份，owner=lead 的任务会漏进
+// 「首辅自办」组格（group:leadown）——组格缺席即兜底正确。
+const audit3LeadOwnCell = audit3Cells.find((node) => node.props.key === 'group:leadown');
+// 运行数口径：兜底错用被查看会话时，阁臣 m-probe 会把 owner=lead 的任务当自己的
+// in_progress → 总览运行数 2；正确身份下阁臣无任务、运行数 1。
+assert.ok(audit3LeadOwnCell !== undefined, '首辅自办组格在场（首辅兜底正确认领 owner=lead）, got ' + JSON.stringify(audit3Cells.map((node) => node.props.key)));
+const audit3LeadOwnTasks = audit3LeadOwnCell.children.flatMap((node) => elements([node])).filter((node) => node.props && 'data-cabinet-task' in node.props).map((node) => node.props['data-cabinet-task']);
+assert.deepEqual(audit3LeadOwnTasks, ['t-lead-1'], '首辅自办组格只装首辅任务, got ' + JSON.stringify(audit3LeadOwnTasks));
+const audit3Running = audit3Nodes.find((node) => node.props && 'data-cabinet-team-running' in node.props);
+assert.ok(audit3Running, '团队总览运行数在场');
+assert.equal(audit3Running.props['data-cabinet-team-running'], '1', '查看阁臣会话时 owner=lead 的任务不把阁臣算进运行数（兜底用解析出的首辅身份）, got ' + audit3Running.props['data-cabinet-team-running']);
+const audit3MateTask = audit3MateCell.children.flatMap((node) => elements([node])).find((node) => node.props && 'data-cabinet-task' in node.props);
+assert.equal(audit3MateTask, undefined, '查看阁臣会话时 owner=lead 的任务不落到阁臣卡（兜底必须用解析出的首辅身份）, got ' + String(audit3MateTask && audit3MateTask.props['data-cabinet-task']));
+const audit3LeadWrap = audit3Nodes.find((node) => node.props?.key === 'leadwrap');
+assert.ok(audit3LeadWrap, '首辅卡 leadwrap 在场');
+const audit3LeadTask = audit3LeadWrap.children.flatMap((node) => elements([node])).find((node) => node.props && 'data-cabinet-task' in node.props);
+assert.ok(audit3LeadTask && audit3LeadTask.props['data-cabinet-task'] === 't-lead-1', '首辅卡仍认领 owner=lead 的任务, got ' + String(audit3LeadTask && audit3LeadTask.props['data-cabinet-task']));
+console.log('PASS audit4dbc1513-3: viewing a mate session never steals owner=lead tasks into the mate card (lead identity = parentSessionId ?? sessionId)');
 console.log('PASS PR-B: badge line (bureau tag reused, 3 mates report to the lead, lead card silent, writeScopes shows first two + 等 1 项 with full title, absent task renders no row) and team overview (total 4 incl. lead, running 2, failed 1, tokens 6000 from 1k/2k/3k with lead skipped, metrics live in the collapsible body, no cost label or currency ever renders)');
 
 // --- task-137 P1: owner stored as the member id still resolves activeTask and its scopes row ---
