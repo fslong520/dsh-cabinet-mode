@@ -5070,6 +5070,10 @@ window.__ModuleLoader__.load({
 			const hintParentId = typeof parentSessionIdHint === 'string' && parentSessionIdHint !== '' ? parentSessionIdHint : undefined;
 			const parentSessionId = sessionParentId ?? hintParentId;
 			const leadSessionId = parentSessionId ?? sessionId;
+			// 审计 4dbc1513 #3：memberOwnsTask 的首辅兜底必须用面板解析出的首辅身份
+			// （parentSessionId ?? sessionId），不能用「当前查看的会话 id」——直接打开
+			// 阁臣子会话时两者不同，否则别人的任务会被判给首辅。
+			const leadIdentitySessionId = leadSessionId;
 			const list = readSessions((state) => state);
 			// Channel 1: api-session/status (running) — one subscription for the roster.
 			const statusMap = readStatus((state) => state);
@@ -5293,7 +5297,7 @@ window.__ModuleLoader__.load({
 			]));
 
 			const lead = members.find((member) => member.role === 'lead');
-			const leadShown = lead ?? { id: sessionId, name: 'lead', role: 'lead', phase: 'active' };
+			const leadShown = lead ?? { id: leadIdentitySessionId, name: 'lead', role: 'lead', phase: 'active' };
 			const mates = members.filter((member) => member.role !== 'lead');
 			// Usage hooks stay above the empty-team return.
 			//
@@ -5750,7 +5754,7 @@ window.__ModuleLoader__.load({
 					// 与事件数是真实计数——缺的不编。
 					const model = modelOf(member.id);
 					const usage = usageOfMember(member);
-					const taskCount = tasks.filter((task) => memberOwnsTask(member, task, sessionId)).length;
+					const taskCount = tasks.filter((task) => memberOwnsTask(member, task, leadIdentitySessionId)).length;
 					const canOpen = typeof openMemberSession === 'function' && openableMember(member);
 					return h('div', {
 						key: member.id,
@@ -5865,7 +5869,7 @@ window.__ModuleLoader__.load({
 				return h('div', { ref: panelRef, style: PANEL }, body);
 			}
 
-			const isLeadTask = (task) => memberOwnsTask(leadShown, task, sessionId);
+			const isLeadTask = (task) => memberOwnsTask(leadShown, task, leadIdentitySessionId);
 			const unassigned = tasks.filter((task) => !task.ownerName);
 			const leadOwn = tasks.filter((task) => task.ownerName !== undefined && isLeadTask(task));
 
@@ -5951,7 +5955,7 @@ window.__ModuleLoader__.load({
 			const overviewLiveOf = (member) => {
 				if (member === undefined || member === null || member.phase !== 'active') return false;
 				if (runningOf(member.id) === true) return true;
-				const own = tasks.filter((task) => memberOwnsTask(member, task, sessionId));
+				const own = tasks.filter((task) => memberOwnsTask(member, task, leadIdentitySessionId));
 				const at = activeTaskOf(own);
 				return at !== null && at !== undefined && at.status === 'in_progress';
 			};
@@ -6026,7 +6030,7 @@ window.__ModuleLoader__.load({
 						// Owner identity is dual: task boards store either the display
 						// name or the member id (deploy: owner=probe-mate = id), so both
 						// must resolve or the card shows idle with no scopes row.
-						const own = tasks.filter((task) => memberOwnsTask(member, task, sessionId));
+						const own = tasks.filter((task) => memberOwnsTask(member, task, leadIdentitySessionId));
 						content = h(MemberCard, {
 							member,
 							running: memberRunning,
