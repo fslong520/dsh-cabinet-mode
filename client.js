@@ -2950,6 +2950,11 @@ window.__ModuleLoader__.load({
 			for (const tool of tools) {
 				while (cursor < bySeq.length && bySeq[cursor].seq <= tool.seq) {
 					const message = bySeq[cursor++];
+					// 审计第 1 条：委派行（kind==='delegation'）是协作事件，不是
+					// 消息边界——跳过它，owner 保持为前一条 assistant，其后的
+					// tool call 才不会因「非 assistant=边界」被清成独立 tools 行。
+					// 时间线仍按 rows.push 的 delegation 过滤保留该行。
+					if (message.kind === 'delegation') continue;
 					owner = message.kind === 'assistant' ? message : undefined;
 				}
 				const exactOwner = tool.step === null ? owner : byStep.get(tool.step);
@@ -5984,10 +5989,15 @@ return {
 				// F2/F3：脉冲一律从 allLanes 收集并按 allLanes 的 fold 引用缓存；搜索只
 				// 作用于渲染（方块看 to 是否可见、连线看两端是否可见），入向事件不被搜索吞掉。
 				const pulseFolds = allLanes.map((member) => group.views(member.id).fold);
+				// 审计第 2 条：senderId 匹配不到泳道、仅 senderName 命中改名后
+				// roster 名时，folds 引用可能不变而 senderOf 的解析已变——缓存键
+				// 必须纳入 lane 的 id+name，改名即重建。
+				const pulseLaneKey = allLanes.map((member) => (member.id || '') + '\u0000' + (member.name || '')).join('\u0001');
 				let pulseCache = panelRef._pulseCache;
 				const cacheFresh = pulseCache !== undefined && Array.isArray(pulseCache.folds)
 					&& pulseCache.folds.length === pulseFolds.length
-					&& pulseCache.folds.every((fold, index) => fold === pulseFolds[index]);
+					&& pulseCache.folds.every((fold, index) => fold === pulseFolds[index])
+					&& pulseCache.laneKey === pulseLaneKey;
 				if (!cacheFresh) {
 					const rawPulse = [];
 					for (const member of allLanes) for (const item of pulseOf(member)) rawPulse.push(item);
@@ -6006,7 +6016,7 @@ return {
 						}
 						kept.push(item);
 					}
-					pulseCache = { folds: pulseFolds, pulse: kept };
+					pulseCache = { folds: pulseFolds, laneKey: pulseLaneKey, pulse: kept };
 					panelRef._pulseCache = pulseCache;
 				}
 				const pulse = pulseCache.pulse;
