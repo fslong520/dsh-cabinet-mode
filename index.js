@@ -616,15 +616,21 @@ function experienceFilePath() {
 	return path.join(process.env.DSH_HOME || path.join(os.homedir(), '.dsh'), 'logs', 'cabinet-experience.jsonl');
 }
 
-/** Pinned partial path (crash-kill safety net), same home pin as the sink line. */
-function experiencePartialPath() {
-	return path.join(path.dirname(experienceFilePath()), 'cabinet-experience.partial.json');
+/**
+ * Pinned partial path (crash-kill safety net), same home pin as the sink line.
+ * One file PER session: sessionId is sanitized so a hostile id cannot traverse
+ * out of logs/, and concurrent sessions never share (or delete) each other's
+ * snapshot — a shared single file let session A's dispose erase session B's.
+ */
+function experiencePartialPath(sessionId) {
+	const sid = String(sessionId ?? '').replace(/[^A-Za-z0-9._-]/g, '_').slice(0, 120) || 'unknown';
+	return path.join(path.dirname(experienceFilePath()), `cabinet-experience.${sid}.partial.json`);
 }
 
-/** Overwrite the single partial snapshot. Never throws; returns {ok,...}. */
-function writeExperiencePartial(record) {
+/** Overwrite ONE session's partial snapshot. Never throws; returns {ok,...}. */
+function writeExperiencePartial(record, sessionId) {
 	try {
-		const file = experiencePartialPath();
+		const file = experiencePartialPath(sessionId ?? record?.sessionId);
 		fs.mkdirSync(path.dirname(file), { recursive: true });
 		fs.writeFileSync(file, JSON.stringify(record));
 		return { ok: true };
@@ -633,9 +639,9 @@ function writeExperiencePartial(record) {
 	}
 }
 
-/** Remove the partial snapshot after a successful full sink. Never throws. */
-function removeExperiencePartial() {
-	try { fs.rmSync(experiencePartialPath(), { force: true }); return { ok: true }; }
+/** Remove ONE session's partial snapshot. Never throws; returns {ok,...}. */
+function removeExperiencePartial(sessionId) {
+	try { fs.rmSync(experiencePartialPath(sessionId), { force: true }); return { ok: true }; }
 	catch (error) { return { ok: false, error: String(error?.message ?? error) }; }
 }
 
@@ -707,19 +713,51 @@ function slimDistillEvent(event) {
  *    see @deepseek-ai/dsh-session/lib/types/types.d.ts:99 — the cabinet preset
  *    is the only preset this plugin's members run under);
  *  - session.meta.agentPreset === 'cabinet' (meta-carried variant);
- *  - session.teamId / session.meta.teamId set (agent-team sessions created for
- *    this cabinet's spawn_teammate members).
- * Anything else — including sessions with no readable owner fields — is
- * skipped and counted; the counter is exposed on the disposer for diagnostics.
- * Rationale: a shared profile hosts many sessions; leaking a plain session's
- * IDs/timings/tool stats to a configured endpoint is a privacy regression.
+ *  - a bare teamId is NOT enough: any team in the same profile would pass.
+ *    The team must be VERIFIED as a cabinet team by verdictTeamCabinet —
+ *    evidence, in order: (a) the live agent's composed preset is 'cabinet'
+ *    (agent-preset-registry composedPreset(ctx), the same check memberKeyOf
+ *    uses at :378), (b) the team roster resolves through the agentTeams
+ *    service AND its root agent composes 'cabinet' (team id is branded from
+ *    the root Session, dsh-experimental-agent-team TeamId(id: SessionId)).
+ *    No evidence → unverified → skip + count. Rationale: a shared profile
+ *    hosts many sessions; leaking a plain session's IDs/timings/tool stats to
+ *    a configured endpoint is a privacy regression.
  */
 function isCabinetOwnedSession(session) {
-	if (session === null || typeof session !== 'object') return false;
-	if (session.agentPreset === 'cabinet' || session.meta?.agentPreset === 'cabinet') return true;
-	if (typeof session.teamId === 'string' && session.teamId !== '') return true;
-	if (typeof session.meta?.teamId === 'string' && session.meta.teamId !== '') return true;
-	return false;
+	return verdictTeamCabinet(session, undefined).owned;
+}
+
+/** Same verdict with a diagnostics reason for operators/tests. */
+function verdictTeamCabinet(session, ctx) {
+	if (session === null || typeof session !== 'object') return { owned: false, reason: 'not-an-object' };
+	if (session.agentPreset === 'cabinet' || session.meta?.agentPreset === 'cabinet') return { owned: true, reason: 'agentPreset' };
+	const teamId = typeof session.teamId === 'string' && session.teamId !== ''
+		? session.teamId
+		: (typeof session.meta?.teamId === 'string' && session.meta.teamId !== '' ? session.meta.teamId : '');
+	if (teamId === '') return { owned: false, reason: 'no-owner-signal' };
+	if (ctx === undefined || typeof ctx.get !== 'function') return { owned: false, reason: 'team-unverified' };
+	// Evidence (a): the live agent behind this session composes the cabinet preset.
+	try {
+		const presets = ctx.get('agentPresets');
+		if (presets !== undefined && typeof presets.composedPreset === 'function' && session.agent?.ctx !== undefined && presets.composedPreset(session.agent.ctx) === 'cabinet') {
+			return { owned: true, reason: 'team-agent-preset' };
+		}
+	} catch { /* fall through to roster evidence */ }
+	// Evidence (b): roster root agent composes 'cabinet' (team id branded from root session).
+	try {
+		const teams = ctx.get('agentTeams');
+		if (teams !== undefined && typeof teams.tryMembership === 'function' && session.agent !== undefined) {
+			const member = teams.tryMembership(session.agent);
+			if (member !== undefined && typeof member.id === 'string' && member.id === teamId) {
+				const presets = ctx.get('agentPresets');
+				if (presets !== undefined && typeof presets.composedPreset === 'function' && member.root?.ctx !== undefined && presets.composedPreset(member.root.ctx) === 'cabinet') {
+					return { owned: true, reason: 'team-roster-preset' };
+				}
+			}
+		}
+	} catch { /* no service → unverified */ }
+	return { owned: false, reason: 'team-unverified' };
 }
 
 const SKIP_WARN_EVERY = 50;
@@ -743,9 +781,18 @@ function makeExperienceDistiller({ ctx, config, warn, fallback }) {
 			} catch { /* warn must never throw */ }
 		}
 	};
+	const endpointMode = typeof policy.endpoint === 'string' && policy.endpoint !== '';
+	const minTurns = Number.isFinite(policy.minTurns) ? policy.minTurns : DISTILL_DEFAULTS.minTurns;
+	// Partial is a FILE artifact: only allowed when the sink itself would write
+	// the file (endpoint-only config never touches disk) and the session has
+	// already reached minTurns — otherwise a crash snapshot could carry a
+	// record the policy would refuse (bypassing minTurns / endpoint-only).
+	const partialAllowed = (record) => !endpointMode && Number.isFinite(record.turns) && record.turns >= minTurns;
 	const flushPartial = (id, state) => {
 		try {
-			const result = writeExperiencePartial(buildExperienceRecord(state, id));
+			const record = buildExperienceRecord(state, id);
+			if (!partialAllowed(record)) return;
+			const result = writeExperiencePartial(record, id);
 			if (result.ok) { state.pendingCount = 0; state.lastFlushAt = Date.now(); counters.partialFlushes += 1; }
 			else warn?.(`cabinet-distill: partial flush failed: ${result.error}`);
 		} catch (error) {
@@ -754,7 +801,8 @@ function makeExperienceDistiller({ ctx, config, warn, fallback }) {
 	};
 	const onEvent = (session, event) => {
 		try {
-			if (!isCabinetOwnedSession(session)) { noteSkip(); return; }
+			const verdict = verdictTeamCabinet(session, ctx);
+			if (!verdict.owned) { noteSkip(); return; }
 			const slim = slimDistillEvent(event);
 			if (slim === undefined) return;
 			const id = session?.id;
@@ -774,9 +822,11 @@ function makeExperienceDistiller({ ctx, config, warn, fallback }) {
 			states.delete(id);
 			if (state === undefined) return;
 			const record = buildExperienceRecord(state, id);
-			void Promise.resolve(sinkExperience(record, policy, { warn })).then(() => {
-				// Full record is durable now (or skipped by minTurns) — drop the partial.
-				removeExperiencePartial();
+			void Promise.resolve(sinkExperience(record, policy, { warn })).then((result) => {
+				// Drop ONLY this session's partial, and only when its full record
+				// is durable (ok) or the policy deliberately skipped it (minTurns).
+				// A failed sink keeps the snapshot for recovery.
+				if (result?.ok === true || result?.skipped === 'minTurns') removeExperiencePartial(id);
 			}).catch((error) => {
 				try { warn?.(`cabinet-distill: sink rejected: ${String(error)}`); } catch { /* noop */ }
 			});
@@ -990,4 +1040,4 @@ async function apply(ctx, config) {
 	}, 'cabinet-member: model selection');
 }
 
-export { prepareModelSessionApi, bureauOf, sectionText, memberBlock, memberModel, modelRoute, clampModel, attachMemberModel, associationModeOf, associationLine, normalizeDistill, buildExperienceRecord, postExperienceJson, experienceFilePath, appendExperienceJsonl, sinkExperience, slimDistillEvent, makeExperienceDistiller, experiencePartialPath, writeExperiencePartial, removeExperiencePartial, initialExperienceState, foldExperienceEvent, isCabinetOwnedSession, resolveCabinetField, parseCabinetJson, isNonEmptyObject, cabinetConfigFile, Config, DEFAULT_LEAD_PROMPT, DEFAULT_MEMBER_PROMPTS, MEMBER_KEYS, MEMBER_LABELS, MEMBER_SECTION, MAX_AVATAR_LENGTH, MAX_MODEL_LENGTH, MAX_NAME_LENGTH, MAX_PROMPT_LENGTH, apply, inject, name };
+export { prepareModelSessionApi, bureauOf, sectionText, memberBlock, memberModel, modelRoute, clampModel, attachMemberModel, associationModeOf, associationLine, normalizeDistill, buildExperienceRecord, postExperienceJson, experienceFilePath, appendExperienceJsonl, sinkExperience, slimDistillEvent, makeExperienceDistiller, experiencePartialPath, writeExperiencePartial, removeExperiencePartial, verdictTeamCabinet, initialExperienceState, foldExperienceEvent, isCabinetOwnedSession, resolveCabinetField, parseCabinetJson, isNonEmptyObject, cabinetConfigFile, Config, DEFAULT_LEAD_PROMPT, DEFAULT_MEMBER_PROMPTS, MEMBER_KEYS, MEMBER_LABELS, MEMBER_SECTION, MAX_AVATAR_LENGTH, MAX_MODEL_LENGTH, MAX_NAME_LENGTH, MAX_PROMPT_LENGTH, apply, inject, name };
