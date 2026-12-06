@@ -368,6 +368,16 @@ if (existsSync(PATCH_PATH)) {
     if (!text.includes('编制卡') || !text.includes('入职包')) evidenceProblems.push('path-1 keywords 编制卡/入职包 missing');
     if (!text.includes('缺卡七项') || !text.includes('补齐后我立即执行')) evidenceProblems.push('path-2 missing-card/top-up quotes missing');
   }
+  // P1 packaging: the evidence file must also ship in the npm tarball, or a
+  // consumer running verify from an installed package fails the check above.
+  try {
+    const pkg = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8'));
+    const filesField = Array.isArray(pkg.files) ? pkg.files : [];
+    const ships = filesField.some((entry) => entry === 'docs/evidence' || entry === 'docs/evidence/' || entry.startsWith('docs/evidence/'));
+    if (!ships) evidenceProblems.push('package.json files lacks docs/evidence — tarball would not ship the evidence file');
+  } catch (error) {
+    evidenceProblems.push(`package.json unreadable for files check: ${error.message}`);
+  }
   if (evidenceProblems.length === 0) ok('real-host evidence: committed file has both dispatch paths (card+onboarding / missing-card report)');
   else bad('real-host evidence', evidenceProblems.join('; '));
 
@@ -404,6 +414,7 @@ if (existsSync(PATCH_PATH)) {
     ['onboarding pack', '入职包'],
     ['five-part task card', '五段任务卡'],
     ['task card completeness', '缺段不许派活'],
+    ['task card field reference', '字段见职责二'],
     ['red line refusal semantics', '不得以拒绝为由中止整个任务'],
     ['onboarding no memory dump', '禁止把整份记忆塞进去'],
   ];
