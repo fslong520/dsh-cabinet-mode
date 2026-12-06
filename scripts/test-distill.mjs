@@ -20,7 +20,6 @@ import {
 	buildExperienceRecord,
 	initialExperienceState,
 	foldExperienceEvent,
-	isCabinetOwnedSession,
 	postExperienceJson,
 	appendExperienceJsonl,
 	sinkExperience,
@@ -333,8 +332,9 @@ await check('10) real host event signatures + dispose order does not change the 
 		assert.equal(a.turns, 1);
 		assert.equal(a.tools.bash, 1);
 		assert.equal(a.tasks[0].status, 'in_progress');
-		assert.equal(isCabinetOwnedSession({ agentPreset: 'cabinet' }), true);
-		assert.equal(isCabinetOwnedSession({}), false);
+		// 纯会话速查（不带 ctx）：只认显式 preset，团队核实必须带 ctx（导出已删，走 verdictTeamCabinet）。
+		assert.equal(verdictTeamCabinet({ agentPreset: 'cabinet' }, undefined).owned, true);
+		assert.equal(verdictTeamCabinet({}, undefined).owned, false);
 	} finally {
 		process.env.DSH_HOME = savedHome;
 		fs.rmSync(home, { recursive: true, force: true });
@@ -460,9 +460,20 @@ await check('14) teamId alone is NOT cabinet: non-cabinet team skipped, verified
 		const cabinetPresetCtx = { get: (k) => (k === 'agentPresets' ? { composedPreset: presetOf } : undefined) };
 		const teamSess = (id, preset) => ({ id, teamId: `team-${id}`, agent: { ctx: { preset } } });
 		assert.equal(verdictTeamCabinet(teamSess('cab-t', 'cabinet'), cabinetPresetCtx).owned, true, 'cabinet-preset team member verified');
-		assert.equal(verdictTeamCabinet(teamSess('plain-t', 'standard'), cabinetPresetCtx).owned, false, 'non-cabinet team skipped');
-		assert.equal(verdictTeamCabinet({ id: 'x', teamId: 'team-x' }, undefined).owned, false, 'no ctx → unverified → skip');
-		assert.equal(verdictTeamCabinet({ id: 'x', teamId: 'team-x' }, { get: () => undefined }).owned, false, 'no services → unverified → skip');
+		// agent.ctx 存在且 composedPreset ≠ cabinet → fail-closed skip（preset 字段缺失也拦）。
+		assert.equal(verdictTeamCabinet(teamSess('plain-t', 'standard'), cabinetPresetCtx).owned, false, 'non-cabinet team skipped: ' + verdictTeamCabinet(teamSess('plain-t', 'standard'), cabinetPresetCtx).reason);
+		// 显式非 cabinet preset 字段 → fail-closed skip（不看 ctx）。
+		assert.equal(verdictTeamCabinet({ id: 'exp-t', teamId: 'team-exp', agentPreset: 'standard' }, cabinetPresetCtx).owned, false, 'explicit non-cabinet preset field skipped');
+		// agent 已释放（agent/agent.ctx 空）且 preset 缺失 → 无法核实 → fail-open 采集。
+		assert.equal(verdictTeamCabinet({ id: 'cab-t2', teamId: 'team-cab2' }, cabinetPresetCtx).owned, true, 'released agent, preset missing → fail-open collect');
+		assert.equal(verdictTeamCabinet({ id: 'cab-t2', teamId: 'team-cab2' }, cabinetPresetCtx).reason, 'preset-missing-collected');
+		// fail-open：无法核实（无 ctx / 无服务 / agent 已释放且 preset 缺失）→ 采集并计数，而非静默清零。
+		assert.equal(verdictTeamCabinet({ id: 'x', teamId: 'team-x' }, undefined).owned, true, 'no ctx → preset missing → fail-open collect');
+		assert.equal(verdictTeamCabinet({ id: 'x', teamId: 'team-x' }, undefined).reason, 'preset-missing-collected');
+		assert.equal(verdictTeamCabinet({ id: 'x', teamId: 'team-x' }, { get: () => undefined }).owned, true, 'no services → fail-open collect');
+		// 显式非 cabinet preset 字段 → fail-closed skip（不看 ctx）。
+		assert.equal(verdictTeamCabinet({ id: 'x', teamId: 'team-x', agentPreset: 'other' }, { get: () => undefined }).owned, false, 'explicit non-cabinet preset → fail-closed skip');
+		assert.equal(verdictTeamCabinet({ id: 'x', teamId: 'team-x', agentPreset: 'other' }, { get: () => undefined }).reason, 'preset-not-cabinet');
 		// --- file sink: only the verified cabinet team session reaches the jsonl ---
 		const handlers = {};
 		const ctx = { on: (name, fn) => { handlers[name] = fn; return () => { delete handlers[name]; }; } };
@@ -581,5 +592,53 @@ await check('16) partial respects policy: endpoint-only never writes disk; below
 	}
 });
 
-assert.equal(passed, 16);
-console.log(`test-distill: ${passed}/16 PASS`);
+await check('17) preset-missing fail-open: released agent collected + counted + one-time warn; explicit other preset skipped', async () => {
+	const savedHome = process.env.DSH_HOME;
+	const home = fs.mkdtempSync(path.join(os.tmpdir(), 'cabinet-distill-failopen-'));
+	process.env.DSH_HOME = home;
+	try {
+		const warns = [];
+		const handlers = {};
+		const ctx = { on: (name, fn) => { handlers[name] = fn; return () => { delete handlers[name]; }; } };
+		const dispose = makeExperienceDistiller({ ctx, config: { distill: policy({ minTurns: 1 }) }, warn: (msg) => warns.push(String(msg)) });
+		// ① agent 已释放（无 agent/agent.ctx）、agentPreset 缺失的内阁会话 → 采集 + 计数
+		const released = { id: 'replay-1', teamId: 'team-replay' };
+		for (let i = 0; i < 3; i += 1) handlers['session/event'](released, ev('turn/start', 1000 + i, { turn: i }));
+		assert.equal(dispose.counters.collected, 3, 'released-agent session collected, got ' + dispose.counters.collected);
+		// 每个事件都会过一次判定：计数按事件走（与 collected 同粒度），warn 仍只一次。
+		assert.equal(dispose.counters.unverifiedButPresetMissing, 3, 'counted per event (same granularity as collected), got ' + dispose.counters.unverifiedButPresetMissing);
+		assert.equal(warns.filter((m) => m.includes('missing agentPreset')).length, 1, 'exactly one visible warn, got ' + warns.length);
+		// 再来一个同形状会话：warn 不重复（每会话仍计数）
+		handlers['session/event']({ id: 'replay-2', teamId: 'team-replay' }, ev('turn/start', 2000, { turn: 1 }));
+		assert.equal(dispose.counters.unverifiedButPresetMissing, 4, 'second session events also counted, got ' + dispose.counters.unverifiedButPresetMissing);
+		assert.equal(warns.filter((m) => m.includes('missing agentPreset')).length, 1, 'warn is once-only, got ' + warns.length);
+		// ② agentPreset='other' → 必 skip，不进 collected
+		handlers['session/event']({ id: 'foreign-1', agentPreset: 'other', teamId: 'team-f' }, ev('turn/start', 3000, { turn: 1 }));
+		assert.equal(dispose.counters.skippedUnknownOwner >= 1, true, 'foreign preset session skipped');
+		assert.equal(dispose.counters.collected, 4, 'foreign preset NOT collected, got ' + dispose.counters.collected);
+		dispose();
+	} finally {
+		process.env.DSH_HOME = savedHome;
+		fs.rmSync(home, { recursive: true, force: true });
+	}
+});
+
+await check('18) verdict export takes ctx (no hard-coded undefined): ctx reaches the verification branch', async () => {
+	// isCabinetOwnedSession 已从导出删除（零调用方，避免写死 ctx=undefined 的坑）；
+	// verdictTeamCabinet(session, ctx) 签名不吞 ctx——同一会话无 ctx 走 fail-open，
+	// 带 ctx 且可核实为非 cabinet 预设时必须走核实分支 fail-closed。
+	const sess = { id: 'v-1', teamId: 'team-v', agent: { ctx: { tag: 'agent-ctx' } } };
+	const foreignCtx = { get: (k) => (k === 'agentPresets' ? { composedPreset: (c) => (c.tag === 'agent-ctx' ? 'standard' : undefined) } : undefined) };
+	assert.equal(verdictTeamCabinet(sess, undefined).owned, true, 'without ctx → fail-open (cannot verify)');
+	assert.equal(verdictTeamCabinet(sess, undefined).reason, 'preset-missing-collected');
+	const withCtx = verdictTeamCabinet(sess, foreignCtx);
+	assert.equal(withCtx.owned, false, 'with ctx the verification branch runs and sees a non-cabinet preset → skip');
+	assert.equal(withCtx.reason, 'agent-not-cabinet-preset', 'reason proves ctx was consumed, got ' + withCtx.reason);
+	// 导出面：陷阱导出必须已删除
+	const mod = await import('../index.js');
+	assert.equal('isCabinetOwnedSession' in mod, false, 'ctx-less trap export removed');
+	assert.equal(typeof mod.verdictTeamCabinet, 'function', 'verdictTeamCabinet stays exported');
+});
+
+assert.equal(passed, 18);
+console.log(`test-distill: ${passed}/18 PASS`);
