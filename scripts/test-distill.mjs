@@ -26,7 +26,8 @@ import {
 	sinkExperience,
 	makeExperienceDistiller,
 	slimDistillEvent,
-	experiencePartialPath
+	experiencePartialPath,
+	verdictTeamCabinet
 } from '../index.js';
 
 const ev = (type, time, data = {}) => ({ type, time, data });
@@ -386,7 +387,7 @@ await check('12) partial flush at 200 events: snapshot overwritten, disposed aft
 			append: undefined,
 		});
 		const session = { id: 'part-1', agentPreset: 'cabinet' };
-		const partial = experiencePartialPath();
+		const partial = experiencePartialPath('part-1');
 		for (let i = 0; i < 199; i += 1) handlers['session/event'](session, ev('turn/start', 1000 + i, { turn: i }));
 		assert.equal(fs.existsSync(partial), false, 'no partial below threshold');
 		handlers['session/event'](session, ev('turn/start', 5000, { turn: 200 }));
@@ -449,5 +450,136 @@ await check('13) real-shaped tool/call + tool/result (callId/step, message.conte
 	assert.equal(JSON.stringify(rec).includes('call_00'), false, 'no call ids in the record');
 });
 
-assert.equal(passed, 13);
-console.log(`test-distill: ${passed}/13 PASS`);
+await check('14) teamId alone is NOT cabinet: non-cabinet team skipped, verified cabinet team collected (both sinks)', async () => {
+	const savedHome = process.env.DSH_HOME;
+	const home = fs.mkdtempSync(path.join(os.tmpdir(), 'cabinet-distill-team-'));
+	process.env.DSH_HOME = home;
+	try {
+		// --- pure verdict: same profile, two teams ---
+		const presetOf = (c) => (c.preset === 'cabinet' ? 'cabinet' : 'other');
+		const cabinetPresetCtx = { get: (k) => (k === 'agentPresets' ? { composedPreset: presetOf } : undefined) };
+		const teamSess = (id, preset) => ({ id, teamId: `team-${id}`, agent: { ctx: { preset } } });
+		assert.equal(verdictTeamCabinet(teamSess('cab-t', 'cabinet'), cabinetPresetCtx).owned, true, 'cabinet-preset team member verified');
+		assert.equal(verdictTeamCabinet(teamSess('plain-t', 'standard'), cabinetPresetCtx).owned, false, 'non-cabinet team skipped');
+		assert.equal(verdictTeamCabinet({ id: 'x', teamId: 'team-x' }, undefined).owned, false, 'no ctx → unverified → skip');
+		assert.equal(verdictTeamCabinet({ id: 'x', teamId: 'team-x' }, { get: () => undefined }).owned, false, 'no services → unverified → skip');
+		// --- file sink: only the verified cabinet team session reaches the jsonl ---
+		const handlers = {};
+		const ctx = { on: (name, fn) => { handlers[name] = fn; return () => { delete handlers[name]; }; } };
+		const dispose = makeExperienceDistiller({
+			ctx,
+			config: { distill: policy({ minTurns: 1 }) },
+			warn: () => {},
+		});
+		// sink ctx carries the preset registry so team membership can be verified
+		ctx.get = (k) => (k === 'agentPresets' ? { composedPreset: presetOf } : undefined);
+		const cab = { id: 'cab-team-1', teamId: 'team-cab', agent: { ctx: { preset: 'cabinet' } } };
+		const plain = { id: 'plain-team-1', teamId: 'team-plain', agent: { ctx: { preset: 'standard' } } };
+		for (const e of sampleEvents) { handlers['session/event'](cab, e); handlers['session/event'](plain, e); }
+		handlers['session/disposed'](cab);
+		handlers['session/disposed'](plain);
+		await new Promise((r) => setTimeout(r, 60));
+		const jsonl = path.join(home, 'logs', 'cabinet-experience.jsonl');
+		const ids = fs.existsSync(jsonl) ? fs.readFileSync(jsonl, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l).sessionId) : [];
+		assert.deepEqual(ids, ['cab-team-1'], `file sink keeps only the verified cabinet team, got ${JSON.stringify(ids)}`);
+		assert.equal(dispose.counters.skippedUnknownOwner > 0, true, 'plain team counted as skipped');
+		dispose();
+		// --- endpoint sink: same isolation ---
+		const received = [];
+		const server = http.createServer((req, res) => { let b = ''; req.on('data', (c) => { b += c; }); req.on('end', () => { received.push(JSON.parse(b)); res.statusCode = 200; res.end('{}'); }); });
+		await new Promise((r) => server.listen(0, '127.0.0.1', r));
+		try {
+			const handlers2 = {};
+			const ctx2 = { on: (name, fn) => { handlers2[name] = fn; return () => { delete handlers2[name]; }; } };
+			ctx2.get = (k) => (k === 'agentPresets' ? { composedPreset: presetOf } : undefined);
+			const dispose2 = makeExperienceDistiller({ ctx: ctx2, config: { distill: policy({ endpoint: `http://127.0.0.1:${server.address().port}/t`, minTurns: 1 }) }, warn: () => {} });
+			for (const e of sampleEvents) { handlers2['session/event'](cab, e); handlers2['session/event'](plain, e); }
+			handlers2['session/disposed'](cab);
+			handlers2['session/disposed'](plain);
+			await new Promise((r) => setTimeout(r, 60));
+			assert.equal(received.length, 1, 'endpoint received only the cabinet team session');
+			assert.equal(received[0].sessionId, 'cab-team-1');
+			dispose2();
+		} finally { server.closeAllConnections?.(); server.close(); }
+	} finally {
+		process.env.DSH_HOME = savedHome;
+		fs.rmSync(home, { recursive: true, force: true });
+	}
+});
+
+await check('15) per-session partial: interleaved flushes isolated, A success deletes only A, sink failure keeps partial', async () => {
+	const savedHome = process.env.DSH_HOME;
+	const home = fs.mkdtempSync(path.join(os.tmpdir(), 'cabinet-distill-per-'));
+	process.env.DSH_HOME = home;
+	try {
+		const handlers = {};
+		const ctx = { on: (name, fn) => { handlers[name] = fn; return () => { delete handlers[name]; }; } };
+		const dispose = makeExperienceDistiller({ ctx, config: { distill: policy({ minTurns: 1 }) }, warn: () => {} });
+		const A = { id: 'sess-A', agentPreset: 'cabinet' };
+		const B = { id: 'sess-B', agentPreset: 'cabinet' };
+		// interleave: both cross 200 events
+		for (let i = 0; i < 100; i += 1) { handlers['session/event'](A, ev('turn/start', 1000 + i, { turn: i })); handlers['session/event'](B, ev('turn/start', 1000 + i, { turn: i })); }
+		for (let i = 0; i < 100; i += 1) { handlers['session/event'](A, ev('turn/start', 2000 + i, { turn: i })); handlers['session/event'](B, ev('turn/start', 2000 + i, { turn: i })); }
+		const pA = experiencePartialPath('sess-A');
+		const pB = experiencePartialPath('sess-B');
+		assert.notEqual(pA, pB, 'two sessions get two files');
+		assert.equal(fs.existsSync(pA), true, 'A partial exists');
+		assert.equal(fs.existsSync(pB), true, 'B partial exists (interleaved flush isolated)');
+		assert.equal(JSON.parse(fs.readFileSync(pA, 'utf8')).sessionId, 'sess-A');
+		assert.equal(JSON.parse(fs.readFileSync(pB, 'utf8')).sessionId, 'sess-B');
+		// A succeeds → only A's partial removed; B untouched
+		handlers['session/disposed'](A);
+		await new Promise((r) => setTimeout(r, 60));
+		assert.equal(fs.existsSync(pA), false, 'A partial removed after A success');
+		assert.equal(fs.existsSync(pB), true, 'B partial kept after A success');
+		// B sink fails (unwritable DSH_HOME) → partial kept
+		const blocker = path.join(os.tmpdir(), `cabinet-distill-per-block-${Date.now()}`);
+		fs.writeFileSync(blocker, 'not a directory');
+		const saved2 = process.env.DSH_HOME;
+		process.env.DSH_HOME = blocker;
+		try {
+			handlers['session/disposed'](B);
+			await new Promise((r) => setTimeout(r, 60));
+		} finally { process.env.DSH_HOME = saved2; fs.rmSync(blocker, { force: true }); }
+		assert.equal(fs.existsSync(pB), true, 'B partial KEPT after sink failure (recovery artifact)');
+		dispose();
+	} finally {
+		process.env.DSH_HOME = savedHome;
+		fs.rmSync(home, { recursive: true, force: true });
+	}
+});
+
+await check('16) partial respects policy: endpoint-only never writes disk; below minTurns never writes', async () => {
+	const savedHome = process.env.DSH_HOME;
+	const home = fs.mkdtempSync(path.join(os.tmpdir(), 'cabinet-distill-gate-'));
+	process.env.DSH_HOME = home;
+	try {
+		// endpoint-only: 400 events, no partial anywhere
+		const handlers = {};
+		const ctx = { on: (name, fn) => { handlers[name] = fn; return () => { delete handlers[name]; }; } };
+		const dispose = makeExperienceDistiller({ ctx, config: { distill: policy({ endpoint: 'http://127.0.0.1:1/disabled', minTurns: 1 }) }, warn: () => {} });
+		const s1 = { id: 'ep-1', agentPreset: 'cabinet' };
+		for (let i = 0; i < 400; i += 1) handlers['session/event'](s1, ev('turn/start', 1000 + i, { turn: i }));
+		const anyPartial = fs.existsSync(path.join(home, 'logs')) && fs.readdirSync(path.join(home, 'logs')).some((f) => f.endsWith('.partial.json'));
+		assert.equal(anyPartial, false, 'endpoint-only config writes NO local partial');
+		assert.equal(fs.existsSync(experiencePartialPath('ep-1')), false, 'endpoint-only per-session file absent');
+		dispose();
+		// file mode but session below minTurns: 400 events, 0 turns, minTurns=3 → no partial
+		const handlers2 = {};
+		const ctx2 = { on: (name, fn) => { handlers2[name] = fn; return () => { delete handlers2[name]; }; } };
+		const dispose2 = makeExperienceDistiller({ ctx: ctx2, config: { distill: policy({ minTurns: 3 }) }, warn: () => {} });
+		const s2 = { id: 'low-1', agentPreset: 'cabinet' };
+		for (let i = 0; i < 400; i += 1) handlers2['session/event'](s2, ev('tool/call', 1000 + i, { name: 'read' }));
+		assert.equal(fs.existsSync(experiencePartialPath('low-1')), false, 'below minTurns writes NO partial');
+		handlers2['session/disposed'](s2);
+		await new Promise((r) => setTimeout(r, 60));
+		assert.equal(fs.existsSync(experiencePartialPath('low-1')), false, 'minTurns skip leaves no partial either');
+		dispose2();
+	} finally {
+		process.env.DSH_HOME = savedHome;
+		fs.rmSync(home, { recursive: true, force: true });
+	}
+});
+
+assert.equal(passed, 16);
+console.log(`test-distill: ${passed}/16 PASS`);
