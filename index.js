@@ -724,24 +724,48 @@ function slimDistillEvent(event) {
  *    hosts many sessions; leaking a plain session's IDs/timings/tool stats to
  *    a configured endpoint is a privacy regression.
  */
-function isCabinetOwnedSession(session) {
-	return verdictTeamCabinet(session, undefined).owned;
+/**
+ * Exported signature is (session, ctx). WITHOUT ctx this can only do a pure
+ * session check (agentPreset present) — team verification REQUIRES ctx
+ * (agentPresets/agentTeams), so a team-only session with no preset cannot be
+ * verified from session fields alone. Never pass a hard-coded undefined here.
+ */
+function isCabinetOwnedSession(session, ctx) {
+	return verdictTeamCabinet(session, ctx).owned;
 }
 
-/** Same verdict with a diagnostics reason for operators/tests. */
+/**
+ * Same verdict with a diagnostics reason for operators/tests.
+ *
+ * Fail-open policy (audit follow-up): this distiller is mounted BY the cabinet
+ * preset — the plugin being loaded proves the deployment is a cabinet. So when
+ * team verification is impossible (no ctx, no agentPresets service, or the
+ * agent/agent.ctx was released after a replay) the session is COLLECTED with
+ * reason 'preset-missing-collected' (counters.unverifiedButPresetMissing),
+ * visible via the one-time warn in makeExperienceDistiller. Fail-closed skip
+ * stays for sessions whose LIVE agent is verifiably non-cabinet (composedPreset
+ * !== 'cabinet' — checked before this fallback) or whose agentPreset field is
+ * present && !== 'cabinet'.
+ */
 function verdictTeamCabinet(session, ctx) {
 	if (session === null || typeof session !== 'object') return { owned: false, reason: 'not-an-object' };
 	if (session.agentPreset === 'cabinet' || session.meta?.agentPreset === 'cabinet') return { owned: true, reason: 'agentPreset' };
+	const presetRaw = typeof session.agentPreset === 'string' ? session.agentPreset : (typeof session.meta?.agentPreset === 'string' ? session.meta.agentPreset : '');
+	if (presetRaw !== '' && presetRaw !== 'cabinet') return { owned: false, reason: 'preset-not-cabinet' };
 	const teamId = typeof session.teamId === 'string' && session.teamId !== ''
 		? session.teamId
 		: (typeof session.meta?.teamId === 'string' && session.meta.teamId !== '' ? session.meta.teamId : '');
 	if (teamId === '') return { owned: false, reason: 'no-owner-signal' };
-	if (ctx === undefined || typeof ctx.get !== 'function') return { owned: false, reason: 'team-unverified' };
-	// Evidence (a): the live agent behind this session composes the cabinet preset.
+	// Evidence (a): the live agent behind this session composes a preset.
+	// Verifiably non-cabinet → fail-closed skip (do not fail-open over a known
+	// foreign preset); cabinet → owned; no live agent/ctx (released or replayed)
+	// → cannot verify → fall through to the preset-missing fail-open branch.
 	try {
 		const presets = ctx.get('agentPresets');
-		if (presets !== undefined && typeof presets.composedPreset === 'function' && session.agent?.ctx !== undefined && presets.composedPreset(session.agent.ctx) === 'cabinet') {
-			return { owned: true, reason: 'team-agent-preset' };
+		if (presets !== undefined && typeof presets.composedPreset === 'function' && session.agent?.ctx !== undefined) {
+			const composed = presets.composedPreset(session.agent.ctx);
+			if (composed === 'cabinet') return { owned: true, reason: 'team-agent-preset' };
+			if (typeof composed === 'string' && composed !== '') return { owned: false, reason: 'agent-not-cabinet-preset' };
 		}
 	} catch { /* fall through to roster evidence */ }
 	// Evidence (b): roster root agent composes 'cabinet' (team id branded from root session).
@@ -756,8 +780,11 @@ function verdictTeamCabinet(session, ctx) {
 				}
 			}
 		}
-	} catch { /* no service → unverified */ }
-	return { owned: false, reason: 'team-unverified' };
+	} catch { /* no service → cannot verify; fall through to fail-open */ }
+	// Verification impossible (ctx absent / service missing / agent released).
+	// Fail-open: the plugin only mounts under the cabinet preset, so absence of
+	// evidence here means "preset missing on a cabinet deployment", not "not ours".
+	return { owned: true, reason: 'preset-missing-collected' };
 }
 
 const SKIP_WARN_EVERY = 50;
@@ -769,8 +796,9 @@ function makeExperienceDistiller({ ctx, config, warn, fallback }) {
 	if (policy === null) return () => {};
 	// Incremental aggregation state per cabinet session: counters only.
 	const states = new Map();
-	const counters = { skippedUnknownOwner: 0, collected: 0, partialFlushes: 0 };
+	const counters = { skippedUnknownOwner: 0, collected: 0, partialFlushes: 0, unverifiedButPresetMissing: 0 };
 	let warnedAt = 0;
+	let presetMissingWarned = false;
 	const noteSkip = () => {
 		counters.skippedUnknownOwner += 1;
 		const n = counters.skippedUnknownOwner;
@@ -803,6 +831,15 @@ function makeExperienceDistiller({ ctx, config, warn, fallback }) {
 		try {
 			const verdict = verdictTeamCabinet(session, ctx);
 			if (!verdict.owned) { noteSkip(); return; }
+			if (verdict.reason === 'preset-missing-collected') {
+				counters.unverifiedButPresetMissing += 1;
+				if (!presetMissingWarned) {
+					presetMissingWarned = true;
+					try {
+						warn?.('cabinet-distill: collected session with missing agentPreset (unverified but preset-absent; plugin only mounts under the cabinet preset — fail-open, counted in counters.unverifiedButPresetMissing)');
+					} catch { /* warn must never throw */ }
+				}
+			}
 			const slim = slimDistillEvent(event);
 			if (slim === undefined) return;
 			const id = session?.id;
@@ -1040,4 +1077,4 @@ async function apply(ctx, config) {
 	}, 'cabinet-member: model selection');
 }
 
-export { prepareModelSessionApi, bureauOf, sectionText, memberBlock, memberModel, modelRoute, clampModel, attachMemberModel, associationModeOf, associationLine, normalizeDistill, buildExperienceRecord, postExperienceJson, experienceFilePath, appendExperienceJsonl, sinkExperience, slimDistillEvent, makeExperienceDistiller, experiencePartialPath, writeExperiencePartial, removeExperiencePartial, verdictTeamCabinet, initialExperienceState, foldExperienceEvent, isCabinetOwnedSession, resolveCabinetField, parseCabinetJson, isNonEmptyObject, cabinetConfigFile, Config, DEFAULT_LEAD_PROMPT, DEFAULT_MEMBER_PROMPTS, MEMBER_KEYS, MEMBER_LABELS, MEMBER_SECTION, MAX_AVATAR_LENGTH, MAX_MODEL_LENGTH, MAX_NAME_LENGTH, MAX_PROMPT_LENGTH, apply, inject, name };
+export { prepareModelSessionApi, bureauOf, sectionText, memberBlock, memberModel, modelRoute, clampModel, attachMemberModel, associationModeOf, associationLine, normalizeDistill, buildExperienceRecord, postExperienceJson, experienceFilePath, appendExperienceJsonl, sinkExperience, slimDistillEvent, makeExperienceDistiller, experiencePartialPath, writeExperiencePartial, removeExperiencePartial, verdictTeamCabinet, initialExperienceState, foldExperienceEvent, resolveCabinetField, parseCabinetJson, isNonEmptyObject, cabinetConfigFile, Config, DEFAULT_LEAD_PROMPT, DEFAULT_MEMBER_PROMPTS, MEMBER_KEYS, MEMBER_LABELS, MEMBER_SECTION, MAX_AVATAR_LENGTH, MAX_MODEL_LENGTH, MAX_NAME_LENGTH, MAX_PROMPT_LENGTH, apply, inject, name };
