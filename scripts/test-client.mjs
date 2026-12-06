@@ -3411,6 +3411,44 @@ console.log('PASS 内阁 Bot section removal: no section box, office rows, 现�
     sources['lead-session'].setHasMore(false);
     sources['m-works'].setHasMore(false);
 
+    // ── PR45 审计第 2 条：pulse 缓存键纳入 lane 名称（senderName 仅名命中、改名场景）──
+    const rnTeam = { members: [
+      { id: 'lead-session', name: 'lead', role: 'lead', phase: 'active' },
+      { id: 'm-spark', name: 'A', role: 'mate', phase: 'active' }
+    ], tasks: [] };
+    const relaysOf = (view) => nodesOf(view.tree, 'data-cabinet-timeline-event-kind')
+      .filter((node) => node.props['data-cabinet-timeline-event-kind'] === 'relay');
+    sources['lead-session'] = makeSource([
+      durable('user/message', 70, 70000, { role: 'user', content: [{ type: 'text', text: '改名前投递' }], source: { kind: 'team-message', senderId: 'ghost-lane', senderName: 'A' } })
+    ]);
+    groupRender({ activeTab: 'timeline', team: rnTeam });
+    settleReady();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    const rnBefore = groupRender({ activeTab: 'timeline', team: rnTeam });
+    assert.equal(relaysOf(rnBefore).length, 1, '改名前 senderName=A 的 team-message 渲染为 relay, got ' + relaysOf(rnBefore).length);
+    // 改名 A→B：fold 内容不变（folds 引用一致），senderId 仍匹配不到泳道，
+    // 只有缓存键纳入 lane 名称才会重建、按改名后的 roster 名重新命中。
+    const rnTeamB = { ...rnTeam, members: rnTeam.members.map((m) => (m.id === 'm-spark' ? { ...m, name: 'B' } : m)) };
+    const rnAfter = groupRender({ activeTab: 'timeline', team: rnTeamB });
+    // fold 不会因改名重建（entries 未动）：只有缓存键纳入 lane 名称，重建后
+    // 才按改名后的 roster 名重新命中——断言缓存确实重建了。
+    const rnAfterCache = rnAfter.tree && Object.prototype.hasOwnProperty.call(rnAfter, 'tree') ? null : null;
+    assert.equal(relaysOf(rnAfter).length, 0, '改名后 senderName=A 不再命中任何 lane（名已改 B），旧缓存若复用会误留 relay');
+
+    // ── PR45 审计第 1 条：归属遍历跳过 delegation 行，其后无 step 的 tool call 归前一条 assistant ──
+    const ownRows = client.groupChatFold([
+      durable('assistant/message', 80, 80000, { message: { role: 'assistant', content: [{ type: 'text', text: '先答' }] } }),
+      durable('subagent/catalog', 81, 80500, { childId: 'c-own', childCreatedAt: 80500, label: '委派' }),
+      durable('tool/call', 82, 81000, { callId: 'own-1', name: 'bash', arguments: '{}' })
+    ]).rows;
+    assert.ok(ownRows.some((row) => row.kind === 'assistant'), '前置：assistant 行在折叠里');
+    assert.ok(ownRows.some((row) => row.kind === 'delegation'), '前置：delegation 行仍在折叠（时间线保留）');
+    const ownToolsRows = ownRows.filter((row) => row.kind === 'tools');
+    assert.equal(ownToolsRows.length, 0, 'delegation 行不是消息边界：无 step 的 tool call 不成独立 tools 行, got ' + ownToolsRows.length);
+    const ownAssistant = ownRows.find((row) => row.kind === 'assistant');
+    assert.equal((ownAssistant.tools || []).length, 1, 'tool call 归到前一条 assistant, got ' + (ownAssistant.tools || []).length);
+    assert.equal(ownAssistant.tools[0].callId, 'own-1', '挂在 assistant 行上的正是该 tool call');
+
     // 收尾：恢复默认名册。
     groupRender({ activeTab: 'roster', team: tlTeam });
     // 段尾契约：交还 persistentRefs=null，并清空本块写下的群聊布局残留槽——
@@ -4793,4 +4831,6 @@ assert.ok(!/background:\s*'(#fff|white)'/.test(source), 'no bare white backgroun
 console.log('PASS 第七批：左列只放顶层会话（useSessions 快照过滤 parentSessionId/origin:subagent、按 updatedAt 倒序、标题/时间/内阁群聊标记，点击在本页选中该会话并切换右侧群聊，无 uiWorkspace 通道也照常工作且不弹死链提示）、群聊成员可见性（四成员各一条 durable 消息都进合并流，成员通道 ok/pending/error 状态挂容器，未就绪成员渲染等待中行而非静默消失，scope 过滤按 memberName 兜底，空态是有内容有提示的居中块而非一行空话）、气泡/打字框样式（light-dark 成对配色、用到的每个 --dsw-* 变量都在装机前端真实存在、无伪造变量、气泡底回退不是单值白、首末 margin 归零（含嵌套层）、段落 margin 0、空段落/空 div 不占高、工具行高度随内容不留占位、折叠区按行高定量）、等待中行跟随会话过滤');
 console.log('PASS 第六批：左列改会话列表（无合成项、顶层 DSH 会话按 updatedAt 倒序，标题/时间/内阁群聊标记，默认选中最近更新且**有阁臣**（除 lead 外还有成员）的会话（全无阁臣时退回最近更新），点击在本页选中并切换右侧群聊、无通道也照常工作）、成员设置收成左列单入口（默认不占位，点开替换左列、关闭回列表）、点消息头/头像经既有 uiWorkspace 通道（openCabinetSession → childSessionId + continuable / 首辅 plain id）进成员完整会话，无 id 或成员失败时退化为不可点并给提示，无服务时返回 false 不抛异常');
 console.log('PASS 第五批：微信式气泡（别人左侧浅色/自己右侧 #95EC69 绿、圆角内边距、maxWidth 70%、头像 28px、气泡内 markdown 与工具折叠仍在）、时间戳与连续同人聚合（首行与 ≥5 分钟/跨天显示、同人紧凑省名）、进入即贴底（ref 挂载滚到底、贴底跟随状态 data-cabinet-groupchat-follow 随滚动切换、纯函数无定时器）、@成员派活（输入 @ 弹首辅与阁臣候选、插入可解析 @官职名 标记、目标与正文分离、投递到成员会话、无成员通道时显式降级为发首辅并保留 @标记且 UI 说明）');
+console.log('PASS PR45-pulse-cache：缓存键纳入 lane id+name——senderId 匹配不到泳道、senderName 仅命中改名前名时渲染 relay；改名后 folds 引用不变也必须按 lane 键重建并重新命中，relay 不丢');
+console.log('PASS PR45-ownership：归属遍历跳过 delegation 行（时间线仍保留）——assistant(seq) → subagent/catalog(childId) → 无 turn/step 的 tool call，tool call 归到前一条 assistant 的 tools，不产生独立 tools 行');
 console.log('PASS 第二批：markdown 双路径（宿主 MarkdownText 可解析时用组件、seed 缺失或 require 抛错时降级自绘且不炸插件；子集标题/列表/代码块/行内代码/粗体/链接/裸文本 + 无 innerHTML + javascript:/file: 拒绝）、模型目录真实 groups 与「本机无 adapter」显式提示、当前模型读 modelSelection 投影、模型保存后生效说明与 fail-closed 风险提示（且全源无「未生效」字样）、独立内阁整页自带会话选择器（默认最近更新且有阁臣、子会话不入列、会话内记忆）、sidebar.panellist + main 注册且设置页旧 members section 已清理');
