@@ -179,8 +179,15 @@ if (pkg) {
   if (!/GET x/.test(indexSrc) && !/tryMembership/.test(indexSrc)) problems.push('index.js does not use tryMembership for team membership');
   if (!/interpolate:\s*false/.test(indexSrc)) problems.push('index.js member section does not disable interpolation');
   if (!/cabinet:member/.test(indexSrc)) problems.push('index.js is missing the cabinet:member section name');
-  if (/DSH_HOME/.test(indexSrc)) problems.push('index.js hardcodes a DSH_HOME-relative import fallback');
-  if (problems.length === 0) ok('index.js: Config + cabinet:member section (per-assembly text, no interpolation, tryMembership, no DSH_HOME path fallback)');
+  // Whitelist pinned to the one legitimate sink line: a line carrying the home
+  // env var must BE the auditFile definition (anchored, tab-indented, no
+  // comment prefix) — re-creating that text in a comment or any other read
+  // (import/require/path join) turns this red. Enforced by test-guard too.
+  const auditSinkLine = /^\tconst auditFile = \(\) => path\.join\(process\.env\.DSH_HOME \|\| path\.join\(os\.homedir\(\), '\.dsh'\), 'logs', 'cabinet-audit\.jsonl'\);$/;
+  const dshHomeLines = indexSrc.split('\n').filter((line) => line.includes('DSH_HOME'));
+  const misplacedDshHome = dshHomeLines.filter((line) => !auditSinkLine.test(line));
+  if (misplacedDshHome.length > 0) problems.push('index.js uses DSH_HOME outside the pinned cabinet-audit.jsonl sink line');
+  if (problems.length === 0) ok('index.js: Config + cabinet:member section (per-assembly text, no interpolation, tryMembership, DSH_HOME only on the cabinet-audit.jsonl path)');
   else bad('index.js member injection', problems.join('; '));
 
   const injectUi = Array.isArray(pkg?.dsh?.client?.inject) && pkg.dsh.client.inject.includes('@deepseek-ai/dsh-client-ui-settings');
